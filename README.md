@@ -189,6 +189,61 @@ python3 -m museum_update --state-dir /tmp/museum-lab operate M2 \
 
 机器已停用、最近开机失败/被阻止，或当前代次已被班点策略禁止时，操作会被拒绝。
 
+### 6. 夜间受控查阅抽签复检
+
+夜间数字档案展向委托人承诺：先封存当晚**实际提供受控查阅服务**的机器名册，
+再按封样人事后交来的候选机号排列公开抽签复查。这一层由
+[`museum_update/audit.py`](museum_update/audit.py)（纯函数引擎）和
+[`museum_update/evidence.py`](museum_update/evidence.py)（证据装配）实现，
+不改变更新控制器原有状态机。
+
+入册与抽签的硬规则：
+
+- **当班依据**：每台机每班用 `gate --phase open/close` 登记两条设备密钥
+  HMAC 签名的当班记录；抽签后可凭签名找回。
+- **办过查阅才算当班**：只有被接受的 `read-archive-card` 操作进入名册；
+  装包、写槽、试启通过（哪怕已接班）但没办业务的机器不收。
+- **一台十次只占一个编号**：名册按机号去重，保留查阅次数用于复检核对。
+- **备机无替检资格**：`register-standby` 登记的同型号备机 `role=standby`，
+  即使产生操作也永不入册、永不被抽中。
+- **封样排列关账后才给**：`audit`/`audit-state` 只读取外部 JSON 排列，
+  按其顺序跳过非本批号机号，取满合同台数；名册内容不依赖排列。
+- **材料未交不递补**：点中机号缺材料记 `not_submitted`，抽签结果不改变，
+  不允许找下一台补足。
+- **复检包最小化**：只能为点中机号提交在役分区、装件整套摘要和脱敏阅览
+  流水；夹带 `operator`/`operation`/卡号/书目等字段直接判 `invalid`。
+- **区域达标才发声明**：阅览室区域清单须自带签名，按去重机号核对每区要求
+  台数；未达标区域的开班声明保持 `pending_verification`，声明里只有机号与
+  台数，不带借阅者和书目。
+
+```bash
+# 当班记录与查阅流水（在 operate 之外新增 gate）
+python3 -m museum_update --state-dir /tmp/mu gate M1 --phase open --by lib-chen
+python3 -m museum_update --state-dir /tmp/mu operate M1 \
+  --operation "read-archive-card CARD-1001" --by staff-lin
+python3 -m museum_update --state-dir /tmp/mu gate M1 --phase close --by lib-chen
+
+# 同型号备机（无替检资格）
+python3 -m museum_update --state-dir /tmp/mu register-standby M4 --label 丁机 --serial DING-0004
+
+# 关账后导出证据包；排列与签过名的区域清单都来自外部 JSON
+python3 -m museum_update --state-dir /tmp/mu make-evidence --shift 1 \
+  --permutation inputs/lottery/permutation.json --areas inputs/lottery/areas.json \
+  --out /tmp/evidence.json
+
+# 纯函数复检：同一份证据包在任何地方重放都得到同一份报告
+python3 -m museum_update audit /tmp/evidence.json --required-count 2
+
+# 或直接对持久状态关账抽签；--submitted 模拟部分材料未到（不递补）
+python3 -m museum_update --state-dir /tmp/mu audit-state --shift 1 --required-count 2 \
+  --permutation inputs/lottery/permutation.json --areas inputs/lottery/areas.json \
+  --submitted M2
+```
+
+题面三套情形（丁/丙跳过取甲乙、丙无查阅只查甲乙、甲材料未入柜其区待核）的
+实跑记录见 [`records/lottery-audit-demo.md`](records/lottery-audit-demo.md)，
+由 `scripts/lottery_audit_demo.py` 生成；20 个审计单元测试在 `tests/test_audit.py`。
+
 ## 掉电恢复
 
 状态在每个关键阶段后原子写入：

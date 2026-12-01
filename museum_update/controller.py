@@ -166,6 +166,7 @@ def initialize_state(
         },
         "next_event_seq": 1,
         "next_receipt_seq": 1,
+        "next_gate_seq": 1,
         "machines": {},
         "orders": {},
         "created_at_shift": 0,
@@ -176,6 +177,7 @@ def initialize_state(
             "id": machine_id,
             "label": label,
             "serial": serial,
+            "role": "active",
             "device_secret": new_device_secret(),
             "active_slot": "a",
             "trial_slot": None,
@@ -188,6 +190,7 @@ def initialize_state(
             "consecutive_good": 0,
             "failures": [],
             "receipts": [],
+            "shift_gates": [],
             "field_operations": [],
             "decision": None,
             "last_boot": None,
@@ -284,6 +287,79 @@ def initialize_state(
 def _power_cut_after(when: Optional[str], expected: str) -> None:
     if when == expected:
         raise PowerCut(expected)
+
+
+def register_standby_machine(
+    store: Store,
+    state: Dict[str, Any],
+    machine_id: str,
+    *,
+    label: str,
+    serial: str,
+) -> Dict[str, Any]:
+    """登记一台同型号备机。
+
+    备机也写有第五代材料、也能开机自检，但 role 固定为 standby：即使它
+    当晚产生了现场操作，关账名册和抽签复检都不会给它替检资格。
+    """
+    if machine_id in state["machines"]:
+        raise StateError(f"机器号已存在: {machine_id}")
+    machine: Dict[str, Any] = {
+        "id": machine_id,
+        "label": label,
+        "serial": serial,
+        "role": "standby",
+        "device_secret": new_device_secret(),
+        "active_slot": "a",
+        "trial_slot": None,
+        "rollback_slot": "a",
+        "slots": {},
+        "min_boot_generation": 5,
+        "bridge_burned": False,
+        "committed_generation": None,
+        "state": "gen5_active",
+        "consecutive_good": 0,
+        "failures": [],
+        "receipts": [],
+        "shift_gates": [],
+        "field_operations": [],
+        "decision": None,
+        "last_boot": None,
+        "rollback_conditions": {
+            "old_slot": "a",
+            "old_generation": 5,
+            "old_slot_must_be": "good",
+            "floor_must_allow_generation": 5,
+            "before_shift": int(state["clock"]["deadline_shift"]),
+            "contract": "standby-has-no-substitution-eligibility",
+            "human": "备机即便型号相同也没有替检资格；本条件仅记录其回退槽状态。",
+        },
+    }
+    gen5_digests: Dict[str, str] = {}
+    for rel_path, data in GEN5_FILES.items():
+        gen5_digests[rel_path] = store.write_bytes_to_slot(machine_id, "a", rel_path, data)
+    from .security import set_digest
+
+    machine["slots"]["a"] = {
+        "generation": 5,
+        "status": "good",
+        "approved": True,
+        "order_id": "FACTORY-GEN5",
+        "file_digests": gen5_digests,
+        "set_digest": set_digest(gen5_digests),
+        "written_shift": None,
+        "last_result": "pass",
+    }
+    state["machines"][machine_id] = machine
+    add_event(
+        store,
+        state,
+        "standby_registered",
+        f"登记同型号备机 {machine_id}（{label}）；备机无替检资格，不进入关账名册。",
+        machine_id=machine_id,
+    )
+    store.save(state)
+    return machine
 
 
 def install_order(
@@ -860,6 +936,84 @@ def reconcile_deadline(
     return results
 
 
+def register_shift_gate(
+    store: Store,
+    state: Dict[str, Any],
+    machine_id: str,
+    *,
+    phase: str,
+    by: str,
+    shift: Optional[int] = None,
+    note: str = "",
+) -> Dict[str, Any]:
+    """登记开馆/闭馆当班记录，并用模拟设备保护密钥签名。
+
+    抽签后要能找回"签过名的当班记录"：每台机每个班点各有一条 open 与
+    close 记录，签名只覆盖机器号、班点、相位和登记人，与装包/试启回执分开。
+    """
+    if phase not in ("open", "close"):
+        raise StateError("当班记录相位只能是 open 或 close")
+    machine = _machine(state, machine_id)
+    shift = int(state["clock"]["shift"] if shift is None else shift)
+    gate_no = int(state.get("next_gate_seq", 1))
+    state["next_gate_seq"] = gate_no + 1
+    payload: Dict[str, Any] = {
+        "schema": "museum-shift-gate/v1",
+        "gate_id": f"G-{machine['id']}-{gate_no:04d}",
+        "machine": machine["id"],
+        "device_serial": machine["serial"],
+        "shift": shift,
+        "phase": phase,
+        "by": by,
+        "note": note,
+    }
+    payload["signature"] = sign_payload(machine["device_secret"], payload)
+    machine.setdefault("shift_gates", []).append(payload)
+    add_event(
+        store,
+        state,
+        f"shift_gate_{phase}",
+        f"已登记并签名 {machine_id} 第 {shift} 班{ '开馆' if phase == 'open' else '闭馆' }当班记录。",
+        machine_id=machine_id,
+        gate_id=payload["gate_id"],
+        shift=shift,
+    )
+    store.save(state)
+    return payload
+
+
+def assign_machine_area(
+    store: Store,
+    state: Dict[str, Any],
+    machine_id: str,
+    area: str,
+) -> Dict[str, Any]:
+    """把机器划入某个阅览室辖区，供区域清单按区核对不同机器数。"""
+    machine = _machine(state, machine_id)
+    if not isinstance(area, str) or not area:
+        raise StateError("区域标识必须是非空字符串")
+    machine["area"] = area
+    add_event(
+        store,
+        state,
+        "area_assigned",
+        f"{machine_id} 划入阅览室辖区 {area}。",
+        machine_id=machine_id,
+        area=area,
+    )
+    store.save(state)
+    return machine
+
+
+def is_read_service(operation: str) -> bool:
+    """受控查阅服务：以 read-archive-card 合同动作开头的现场操作。
+
+    装包、写槽、试启等动作不会进入这条判定，因此"曾装包/试启通过却未办
+    现场业务"与"确实办过查阅"可以严格区分。
+    """
+    return isinstance(operation, str) and operation.startswith("read-archive-card")
+
+
 def field_operation(
     store: Store,
     state: Dict[str, Any],
@@ -889,6 +1043,7 @@ def field_operation(
         "operation": operation,
         "generation": generation,
         "contract": contract,
+        "service": "read-archive-card" if is_read_service(operation) else "other-field-op",
         "accepted": True,
     }
     machine.setdefault("field_operations", []).append(record)

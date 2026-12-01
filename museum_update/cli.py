@@ -7,7 +7,9 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from . import controller
+from .audit import run_lottery_audit
 from .errors import CtlError, PowerCut
+from .evidence import audit_from_state, build_evidence, build_review_packet
 from .packages import verify_package
 from .report import (
     format_all_markdown,
@@ -239,6 +241,214 @@ def cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_gate(args: argparse.Namespace) -> int:
+    store = _store(args)
+    state = _load_state(store)
+    gate = controller.register_shift_gate(
+        store, state, args.machine, phase=args.phase, by=args.by, note=args.note
+    )
+    if args.json:
+        _print_json(gate)
+    else:
+        label = "开馆" if args.phase == "open" else "闭馆"
+        print(f"🗝️ 已登记并签名 {args.machine} 第 {gate['shift']} 班{label}当班记录 {gate['gate_id']}")
+    return 0
+
+
+def cmd_register_standby(args: argparse.Namespace) -> int:
+    store = _store(args)
+    state = _load_state(store)
+    machine = controller.register_standby_machine(
+        store, state, args.machine, label=args.label, serial=args.serial
+    )
+    if args.json:
+        _print_json({k: machine[k] for k in ("id", "label", "serial", "role", "state")})
+    else:
+        print(f"🧊 已登记备机 {args.machine}（{args.label}）；role=standby，无替检资格。")
+    return 0
+
+
+def cmd_assign_area(args: argparse.Namespace) -> int:
+    store = _store(args)
+    state = _load_state(store)
+    machine = controller.assign_machine_area(store, state, args.machine, args.area)
+    if args.json:
+        _print_json({"machine": machine["id"], "area": machine["area"]})
+    else:
+        print(f"📍 {args.machine} 已划入辖区 {args.area}。")
+    return 0
+
+
+def _load_json_array(path: str | Path) -> list:
+    p = Path(path)
+    try:
+        value = json.loads(p.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise CtlError(f"输入文件不存在: {p}") from exc
+    except json.JSONDecodeError as exc:
+        raise CtlError(f"输入 JSON 无效 {p}: {exc}") from exc
+    if not isinstance(value, list):
+        raise CtlError(f"输入文件顶层必须是 JSON 数组: {p}")
+    return value
+
+
+def _load_area_lists(args: argparse.Namespace) -> list[Dict[str, Any]]:
+    if not args.areas:
+        return []
+    value = _load_json_array(args.areas)
+    return value
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    """对封样人交来的证据包（含完整候选排列）执行抽签复检。"""
+    evidence = _load_json_file(args.evidence)
+    if evidence.get("schema") != "museum-review-evidence/v1":
+        raise CtlError("证据包 schema 必须是 museum-review-evidence/v1")
+    shift = args.shift if args.shift is not None else evidence.get("audit_shift")
+    if not isinstance(shift, int):
+        raise CtlError("必须用 --shift 指定班点，或在证据包中提供 audit_shift")
+    report = run_lottery_audit(evidence, shift, args.required_count)
+    if args.json or args.out:
+        text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True)
+        if args.out:
+            Path(args.out).write_text(text + "\n", encoding="utf-8")
+            print(f"审计报告已写入 {args.out}")
+        else:
+            print(text)
+    else:
+        print(format_audit_report(report))
+    return 0
+
+
+def cmd_audit_state(args: argparse.Namespace) -> int:
+    """直接对持久状态关账并抽签（排列与辖区约定仍由外部 JSON 提供）。"""
+    store = _store(args)
+    state = _load_state(store)
+    permutation_doc = _load_json_file(args.permutation)
+    permutation = permutation_doc.get("candidate_permutation")
+    if not isinstance(permutation, list):
+        raise CtlError("排列文件必须含 candidate_permutation 数组")
+    area_lists = _load_area_lists(args)
+    submitted = None
+    if args.submitted:
+        submitted = [item.strip() for item in args.submitted.split(",") if item.strip()]
+    report = audit_from_state(
+        state,
+        args.shift,
+        args.required_count,
+        permutation,
+        area_lists,
+        submitted_machines=submitted,
+    )
+    if args.json:
+        _print_json(report)
+    else:
+        print(format_audit_report(report))
+    return 0
+
+
+def cmd_make_packet(args: argparse.Namespace) -> int:
+    """为点中机号从持久状态出一份脱敏复检材料 JSON。"""
+    store = _store(args)
+    state = _load_state(store)
+    packet = build_review_packet(state, args.machine, args.shift)
+    if args.out:
+        Path(args.out).write_text(
+            json.dumps(packet, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        print(f"复检材料已写入 {args.out}（不含借阅者/书目）")
+    else:
+        _print_json(packet)
+    return 0
+
+
+def cmd_make_evidence(args: argparse.Namespace) -> int:
+    """关账后从持久状态导出完整证据包，供审查人独立重放。"""
+    store = _store(args)
+    state = _load_state(store)
+    permutation_doc = _load_json_file(args.permutation)
+    permutation = permutation_doc.get("candidate_permutation")
+    if not isinstance(permutation, list):
+        raise CtlError("排列文件必须含 candidate_permutation 数组")
+    area_lists = _load_area_lists(args)
+    drawn_machines = None
+    if args.with_packets:
+        from .audit import build_duty_roster, draw_machine_ids
+
+        roster = build_duty_roster(
+            build_evidence(state, args.shift, permutation, area_lists, include_secrets=not args.no_secrets),
+            args.shift,
+        )
+        drawn_machines = draw_machine_ids(roster, permutation, args.required_count)
+    evidence = build_evidence(
+        state,
+        args.shift,
+        permutation,
+        area_lists,
+        include_secrets=not args.no_secrets,
+        drawn_machines=drawn_machines,
+    )
+    text = json.dumps(evidence, ensure_ascii=False, indent=2, sort_keys=True)
+    if args.out:
+        Path(args.out).write_text(text + "\n", encoding="utf-8")
+        print(f"证据包已写入 {args.out}")
+    else:
+        print(text)
+    return 0
+
+
+def format_audit_report(report: Dict[str, Any]) -> str:
+    lines = [
+        "夜间受控查阅抽签复检报告",
+        f"班点: 第 {report['shift']} 班 / 合同台数: {report['required_count']} / "
+        f"抽签是否取满: {'是' if report['draw_complete'] else '否（不递补）'}",
+        "",
+        "关账名册（去重后每机一个编号）:",
+    ]
+    for entry in report["roster"]:
+        verdict = "入册" if entry["eligible"] else "不收"
+        reason = f"；原因={','.join(entry['exclusions'])}" if entry["exclusions"] else ""
+        lines.append(
+            f"  - {entry['machine']}: 当班查阅 {entry['read_count']} 次，"
+            f"签名开关馆={'齐' if entry['signed_gates_complete'] else '缺'}，"
+            f"区域={entry['area'] or '-'} → {verdict}{reason}"
+        )
+    lines += [
+        "",
+        f"封样排列: {', '.join(report['candidate_permutation'])}",
+        f"抽中机号: {', '.join(report['drawn_machines']) or '（无）'}",
+        "",
+        "复检材料:",
+    ]
+    for packet in report["review_packets"]:
+        lines.append(f"  - {packet['machine']}: {packet['status']}（查阅计数={packet['read_count']}）")
+        for check in packet["checks"]:
+            mark = "✅" if check["result"] == "pass" else "❌"
+            detail = f"：{check['detail']}" if check["detail"] else ""
+            lines.append(f"      {mark} {check['name']}{detail}")
+    if not report["review_packets"]:
+        lines.append("  （无机号被抽中）")
+    lines.append("")
+    lines.append("阅览室区域结算:")
+    for area in report["areas"]:
+        statement = area["statement"]["status"]
+        lines.append(
+            f"  - {area['area']}: 要求 {area['required_distinct_count']} 台，"
+            f"核实通过 {len(area['verified_machines'])} 台 {area['verified_machines']}，"
+            f"清单签名={'有效' if area['signed_list'] else '无效'} → {statement}"
+        )
+    if not report["areas"]:
+        lines.append("  （未提供辖区清单）")
+    lines.append("")
+    lines.append(f"异常记录 {len(report['anomalies'])} 条:")
+    for anomaly in report["anomalies"]:
+        target = f"[{anomaly['machine']}] " if anomaly["machine"] else ""
+        lines.append(f"  - {anomaly['code']}: {target}{anomaly['detail']}")
+    if not report["anomalies"]:
+        lines.append("  无")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="museum_update",
@@ -335,6 +545,64 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("report", help="输出全部 Markdown 记录")
     p.set_defaults(func=cmd_report)
+
+    p = sub.add_parser("gate", help="登记开馆/闭馆当班记录并由模拟设备密钥签名")
+    p.add_argument("machine")
+    p.add_argument("--phase", choices=["open", "close"], required=True)
+    p.add_argument("--by", default="duty-librarian")
+    p.add_argument("--note", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_gate)
+
+    p = sub.add_parser("register-standby", help="登记一台同型号备机（无替检资格）")
+    p.add_argument("machine")
+    p.add_argument("--label", required=True)
+    p.add_argument("--serial", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_register_standby)
+
+    p = sub.add_parser("assign-area", help="把机器划入阅览室辖区")
+    p.add_argument("machine")
+    p.add_argument("--area", required=True)
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_assign_area)
+
+    p = sub.add_parser("make-packet", help="为点中机号出脱敏复检材料（在役分区/装件/阅览流水）")
+    p.add_argument("machine")
+    p.add_argument("--shift", type=int, required=True)
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_make_packet)
+
+    p = sub.add_parser("make-evidence", help="关账后导出完整证据包，供独立重放")
+    p.add_argument("--shift", type=int, required=True)
+    p.add_argument("--permutation", required=True, help="封样人事后交来的完整候选机号排列 JSON")
+    p.add_argument("--areas", default=None, help="各阅览室签过名的区域清单 JSON")
+    p.add_argument("--with-packets", action="store_true", help="同时附上点中机号的脱敏复检材料")
+    p.add_argument("--required-count", type=int, default=2, help="--with-packets 时的合同抽取台数")
+    p.add_argument("--no-secrets", action="store_true", help="外发前剔除设备密钥（验签需另取信任渠道）")
+    p.add_argument("--out", default=None)
+    p.set_defaults(func=cmd_make_evidence)
+
+    p = sub.add_parser("audit", help="对证据包执行关账名册/抽签/复检/区域结算")
+    p.add_argument("evidence", help="make-evidence 或手工构造的证据包 JSON")
+    p.add_argument("--required-count", type=int, required=True, help="合同规定抽取台数")
+    p.add_argument("--shift", type=int, default=None)
+    p.add_argument("--out", default=None, help="把机器可读报告写到文件")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("audit-state", help="直接对持久状态关账、抽签并复检")
+    p.add_argument("--shift", type=int, required=True)
+    p.add_argument("--required-count", type=int, required=True)
+    p.add_argument("--permutation", required=True)
+    p.add_argument("--areas", default=None)
+    p.add_argument(
+        "--submitted",
+        default=None,
+        help="逗号分隔的实际交料机号；不给则视为点中机号材料俱全，缺失机号记未交且不递补",
+    )
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_audit_state)
     return parser
 
 

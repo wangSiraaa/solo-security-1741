@@ -1,0 +1,14 @@
+[
+  {
+    "area": "ROOM-A",
+    "requires_machines": ["M3", "M1"],
+    "required_distinct_count": 1,
+    "signature_secret": "secret-room-a"
+  },
+  {
+    "area": "ROOM-B",
+    "requires_machines": ["M2"],
+    "required_distinct_count": 1,
+    "signature_secret": "secret-room-b"
+  }
+]

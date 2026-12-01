@@ -1,0 +1,5 @@
+{
+  "schema": "museum-sealed-permutation/v1",
+  "note": "封样人在名册关账后才交来的完整候选机号排列；引擎按此顺序跳过非本批号机号",
+  "candidate_permutation": ["M4", "M3", "M1", "M2"]
+}
